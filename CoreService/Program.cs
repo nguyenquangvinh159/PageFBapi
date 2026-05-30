@@ -13,17 +13,6 @@ builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
-builder.Services.Configure<FacebookClientOptions>(
-    builder.Configuration.GetSection("Facebook"));
-
-builder.Services.AddHttpClient<IFacebookApiClient, FacebookApiClient>(client =>
-{
-    var baseUrl = builder.Configuration["Facebook:BaseUrl"]
-                  ?? "https://graph.facebook.com/v19.0/";
-    if (!baseUrl.EndsWith("/")) baseUrl += "/";
-    client.BaseAddress = new Uri(baseUrl);
-});
-
 builder.Services.AddDbContext<CoreDbContext>(opts =>
     opts.UseNpgsql(builder.Configuration.GetConnectionString("Postgres")));
 
@@ -46,6 +35,13 @@ builder.Services.Configure<KafkaConsumerOptions>(
 builder.Services.AddHostedService<CoreEventConsumerService>();
 
 var app = builder.Build();
+
+// Tự động tạo database nếu chưa có (Dùng cho môi trường Dev)
+using (var scope = app.Services.CreateScope())
+{
+    var db = scope.ServiceProvider.GetRequiredService<CoreDbContext>();
+    db.Database.EnsureCreated();
+}
 
 // Configure the HTTP request pipeline.
 if (app.Environment.IsDevelopment())

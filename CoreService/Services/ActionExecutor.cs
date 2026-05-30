@@ -6,15 +6,14 @@ namespace CoreService.Services
 {
     public class ActionExecutor
     {
-        private readonly IFacebookApiClient _fb;
         private readonly CoreDbContext _db;
         private readonly ILogger<ActionExecutor> _logger;
         private readonly IReplyCommandPublisher _replyPublisher;
 
-        public ActionExecutor(IFacebookApiClient fb, CoreDbContext db,
+        public ActionExecutor(CoreDbContext db,
             ILogger<ActionExecutor> logger, IReplyCommandPublisher replyPublisher)
         {
-            _fb = fb; _db = db; _logger = logger; _replyPublisher = replyPublisher;
+            _db = db; _logger = logger; _replyPublisher = replyPublisher;
         }
 
         public async Task ExecuteAsync(
@@ -25,18 +24,43 @@ namespace CoreService.Services
             switch (action)
             { 
                 case DecisionAction.HideComment:
-                    await _fb.HideCommentAsync(evt.CommentId!, ct);
-                    _logger.LogInformation("Hidden comment {CommentId}", evt.CommentId);
+                    await _replyPublisher.PublishAsync(
+                        eventId: evt.EventId,
+                        action: "hide_comment",
+                        message: "",
+                        pageId: evt.PageId ?? "",
+                        commentId: evt.CommentId,
+                        ct: ct);
+                    _logger.LogInformation("Pushed HideComment for comment {CommentId}", evt.CommentId);
                     break;
 
                 case DecisionAction.BlacklistUser:
                     await AddToBlacklistAsync(evt, ct);
-                    await _fb.HideCommentAsync(evt.CommentId!, ct);
-                    _logger.LogWarning("Blacklisted user {ActorId}", evt.ActorId);
+                    await _replyPublisher.PublishAsync(
+                        eventId: evt.EventId,
+                        action: "hide_comment",
+                        message: "",
+                        pageId: evt.PageId ?? "",
+                        commentId: evt.CommentId,
+                        ct: ct);
+                    await _replyPublisher.PublishAsync(
+                        eventId: evt.EventId + "_block", // Generate unique ID for block command
+                        action: "block_user",
+                        message: evt.ActorId ?? "", // Using message to pass ActorId
+                        pageId: evt.PageId ?? "",
+                        commentId: evt.CommentId,
+                        ct: ct);
+                    _logger.LogWarning("Blacklisted user {ActorId} and pushed commands", evt.ActorId);
                     break;
 
                 case DecisionAction.QueueForReview:
-                    await _fb.HideCommentAsync(evt.CommentId!, ct);
+                    await _replyPublisher.PublishAsync(
+                        eventId: evt.EventId,
+                        action: "hide_comment",
+                        message: "",
+                        pageId: evt.PageId ?? "",
+                        commentId: evt.CommentId,
+                        ct: ct);
                     _db.ReviewQueueItems.Add(new ReviewQueueItem
                     {
                         EventId = evt.EventId,
@@ -54,6 +78,7 @@ namespace CoreService.Services
                     // Gửi lệnh sang topic reply_commands để Page API nhận và gọi Facebook Graph API
                     await _replyPublisher.PublishAsync(
                         eventId: evt.EventId,
+                        action: "auto_reply",
                         message: replyMessage,
                         pageId: evt.PageId ?? "",
                         commentId: evt.CommentId,

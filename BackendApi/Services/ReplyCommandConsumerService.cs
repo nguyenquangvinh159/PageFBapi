@@ -2,9 +2,11 @@ using Confluent.Kafka;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using System.Threading;
 using System.Threading.Tasks;
 using System;
+using System.Text.Json.Nodes;
 
 namespace BackendApi.Services
 {
@@ -42,7 +44,7 @@ namespace BackendApi.Services
                 EnableAutoCommit = false // Tự quản lý việc commit offset sau khi xử lý thành công
             };
 
-            using var consumer = new ConsumerBuilder<Ignore, string>(config).Build();
+            using var consumer = new ConsumerBuilder<string, string>(config).Build();
             
             // Subscribe vào 2 topic theo đúng yêu cầu đề bài
             consumer.Subscribe(new[] { "reply_commands", "send_retry" });
@@ -59,25 +61,52 @@ namespace BackendApi.Services
                         
                         _logger.LogInformation($"[Kafka Message] Topic: {cr.Topic} | Dữ liệu: {cr.Message.Value}");
 
-                        // Khởi tạo Scope để lấy DbContext (vì DbContext là Scoped, Consumer là Singleton)
+                        // Khởi tạo Scope để lấy DbContext và FacebookApiClient
                         using var scope = _serviceProvider.CreateScope();
                         var dbContext = scope.ServiceProvider.GetRequiredService<BackendApi.Data.BackendDbContext>();
+                        var fbClient = scope.ServiceProvider.GetRequiredService<IFacebookApiClient>();
 
-                        // GIẢ SỬ: Dữ liệu JSON có trường "EventId" làm khóa (idempotency key)
-                        // TODO: Deserialize cr.Message.Value thành Object để lấy EventId thực tế
-                        // Ở đây tạo tạm 1 EventId giả lập để test logic Database
-                        string eventId = "GIẢ_LẬP_ID_" + cr.Offset.Value; 
+                        // Parse JSON payload
+                        string eventId = cr.Message.Key; // Có thể lấy từ Key
+                        string action = "auto_reply";
+                        string commentId = "";
+                        string pageId = "";
+                        string message = "";
+
+                        try 
+                        {
+                            var json = JsonNode.Parse(cr.Message.Value);
+                            if (json != null)
+                            {
+                                eventId = json["EventId"]?.GetValue<string>() ?? eventId;
+                                action = json["Action"]?.GetValue<string>() ?? action;
+                                commentId = json["CommentId"]?.GetValue<string>() ?? "";
+                                pageId = json["PageId"]?.GetValue<string>() ?? "";
+                                message = json["Message"]?.GetValue<string>() ?? "";
+                            }
+                        }
+                        catch (Exception parseEx)
+                        {
+                            _logger.LogError(parseEx, "Lỗi khi parse JSON: {Payload}", cr.Message.Value);
+                            consumer.Commit(cr);
+                            continue; // Bỏ qua message không hợp lệ
+                        }
+
+                        if (string.IsNullOrEmpty(eventId))
+                        {
+                            eventId = Guid.NewGuid().ToString(); // Fallback nếu không có ID
+                        }
 
                         // 1. Check Idempotency Key trong Database
                         var existingRecord = await dbContext.IdempotencyRecords.FindAsync(new object[] { eventId }, stoppingToken);
                         if (existingRecord != null && existingRecord.Status == "SUCCESS")
                         {
-                            _logger.LogWarning($"[Idempotency] Message {eventId} đã được xử lý trước đó. Bỏ qua.");
+                            _logger.LogWarning($"[Idempotency] Message {eventId} đã được xử lý thành công trước đó. Bỏ qua.");
                             consumer.Commit(cr);
                             continue;
                         }
 
-                        // 2. Lưu trạng thái PENDING trước khi gọi Facebook (tùy chọn nhưng an toàn hơn)
+                        // 2. Lưu trạng thái PENDING trước khi gọi Facebook
                         if (existingRecord == null)
                         {
                             existingRecord = new BackendApi.Data.IdempotencyRecord { EventId = eventId, Status = "PENDING" };
@@ -85,18 +114,33 @@ namespace BackendApi.Services
                             await dbContext.SaveChangesAsync(stoppingToken);
                         }
 
-                        // 3. Nếu chưa có -> Gọi Facebook Graph API gửi reply.
+                        // 3. Gọi Facebook Graph API
                         try
                         {
-                            // TODO: Gọi qua Facebook API ở đây
-                            // throw new Exception("Giả lập lỗi gọi Facebook API bị timeout!"); 
-                            _logger.LogInformation($"=> Đang gửi Reply cho Event {eventId}...");
+                            _logger.LogInformation($"=> Đang thực hiện {action} cho Event {eventId}...");
+
+                            if (action == "hide_comment" && !string.IsNullOrEmpty(commentId))
+                            {
+                                await fbClient.HideCommentAsync(commentId, stoppingToken);
+                            }
+                            else if (action == "block_user" && !string.IsNullOrEmpty(pageId) && !string.IsNullOrEmpty(message))
+                            {
+                                await fbClient.BlockUserAsync(pageId, message, stoppingToken);
+                            }
+                            else if (action == "auto_reply" && !string.IsNullOrEmpty(commentId))
+                            {
+                                await fbClient.ReplyToCommentAsync(commentId, message, stoppingToken);
+                            }
+                            else
+                            {
+                                _logger.LogWarning("Action {Action} không hợp lệ hoặc thiếu dữ liệu. Bỏ qua.", action);
+                            }
 
                             // 4. Nếu thành công -> Cập nhật Status = SUCCESS -> Commit offset.
                             existingRecord.Status = "SUCCESS";
                             await dbContext.SaveChangesAsync(stoppingToken);
                             
-                            _logger.LogInformation($"[OK] Đã gửi Facebook thành công. Đã lưu Idempotency Key. Commit Kafka offset.");
+                            _logger.LogInformation($"[OK] Đã gửi Facebook thành công. Cập nhật DB và Commit Kafka offset.");
                             consumer.Commit(cr);
                         }
                         catch (Exception fbEx)
@@ -109,11 +153,13 @@ namespace BackendApi.Services
 
                             // Bắn tin nhắn sang topic 'send_failed' để Retry Service xử lý
                             var producerConfig = new ProducerConfig { BootstrapServers = _configuration["Kafka:BootstrapServers"] ?? "localhost:9092" };
-                            using var producer = new ProducerBuilder<Null, string>(producerConfig).Build();
+                            using var producer = new ProducerBuilder<string, string>(producerConfig).Build();
                             
-                            string failedMessagePayload = cr.Message.Value; // Ném nguyên cục JSON cũ sang cho Retry xử lý
-                            
-                            await producer.ProduceAsync("send_failed", new Message<Null, string> { Value = failedMessagePayload }, stoppingToken);
+                            await producer.ProduceAsync("send_failed", new Message<string, string> 
+                            { 
+                                Key = eventId, 
+                                Value = cr.Message.Value 
+                            }, stoppingToken);
                             
                             _logger.LogWarning($"[RETRY] Đã đẩy message của Event {eventId} sang topic 'send_failed'. Commit offset để qua tin khác.");
                             

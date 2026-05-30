@@ -7,7 +7,7 @@ namespace CoreService.Services
 {
     public interface IReplyCommandPublisher
     {
-        Task PublishAsync(string eventId, string message, string pageId, string? commentId, CancellationToken ct);
+        Task PublishAsync(string eventId, string action, string message, string pageId, string? commentId, CancellationToken ct);
     }
 
     public class ReplyCommandPublisher : IReplyCommandPublisher, IDisposable
@@ -33,6 +33,7 @@ namespace CoreService.Services
 
         public async Task PublishAsync(
             string eventId,
+            string action,
             string message,
             string pageId,
             string? commentId,
@@ -41,6 +42,7 @@ namespace CoreService.Services
             var payload = JsonSerializer.Serialize(new
             {
                 EventId = eventId,
+                Action = action,
                 Message = message,
                 PageId = pageId,
                 CommentId = commentId
@@ -54,8 +56,8 @@ namespace CoreService.Services
                 }, ct);
 
             _logger.LogInformation(
-                "Đã tự động đẩy lệnh Reply vào topic 'reply_commands' cho EventId={EventId}",
-                eventId);
+                "Đã tự động đẩy lệnh '{Action}' vào topic 'reply_commands' cho EventId={EventId}",
+                action, eventId);
         }
 
         public void Dispose()
